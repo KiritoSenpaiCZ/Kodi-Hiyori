@@ -1,0 +1,4 @@
+<settings>
+    <setting id="username" type="text" label="Hiyori.cz username" default=""/>
+    <setting id="password" type="text" label="Hiyori.cz password" option="hidden" default=""/>
+</settings>
