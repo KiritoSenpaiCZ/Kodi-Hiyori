@@ -2,31 +2,24 @@
 """
 Hiyori.cz Subtitle Downloader - Kodi subtitle service addon.
 
-Rebuilt from scratch (the original addon's source was lost) using:
-  - hiyoriaddoncontext.md, this project's own written history of the
-    original addon (site specifics, bugs hit and fixed).
-  - hiyori.lua, the VLC-extension port of this same site logic, whose
-    scraping code was re-verified live against the real site in 2026-09
-    and is more current than the old Kodi notes (the site's markup has
-    drifted at least once since the original addon was last touched).
+Reuses the site-scraping logic proven live in the hiyori.lua VLC
+extension (this addon's Python port of that same logic).
 
-Design choices carried over on purpose from both predecessors:
-  - No session/login caching - logs in fresh on every search and every
-    download. Simplicity over performance, same tradeoff as before.
-  - Subtitle table parsing is content-based, not column-index-based
-    (language cell = exact "CZ"/"SK" text; episode number + episode
-    title = the td pair where a short bare-digit td is immediately
-    followed by a title td; download link = whichever <a> in the row
-    has "btn-primary" in its class or an onclick starting with
-    "Download") - this is the fix for the single biggest recurring bug
-    class in the original addon (column order isn't stable across
-    anime pages).
-  - External/forwarded subtitles are listed but never auto-downloaded -
-    selecting one shows the raw URL instead, same explicit policy as
-    before.
-  - Heavy debug logging via log() - enable Kodi's debug log
-    (Settings -> System -> Logging), reproduce, then grep kodi.log for
-    "[Hiyori]" and paste the lines back for troubleshooting.
+Design choices carried over on purpose:
+- No session/login caching - logs in fresh on every search and every
+  download. Simplicity over performance.
+- Subtitle table parsing is content-based, not column-index-based
+  (language cell = exact "CZ"/"SK" text; episode number + episode
+  title = the td pair where a short bare-digit td is immediately
+  followed by a title td; download link = whichever <a> in the row
+  has "btn-primary" in its class or an onclick starting with
+  "Download") - this avoids the single biggest recurring bug class
+  on this site (column order isn't stable across anime pages).
+- External/forwarded subtitles are listed but never auto-downloaded -
+  selecting one shows the raw URL instead.
+- Heavy debug logging via log() - enable Kodi's debug log
+  (Settings -> System -> Logging), reproduce, then grep kodi.log for
+  "[Hiyori]" and paste the lines back for troubleshooting.
 """
 
 import difflib
@@ -67,21 +60,17 @@ HEADERS = {
 LANG_NAMES = {"CZ": "Czech", "SK": "Slovak"}
 LANG_FLAGS = {"CZ": "cs", "SK": "sk"}  # ISO 639-1 codes Kodi's flag art expects
 
-
 # ---------------- small helpers ----------------
 
 def log(msg):
     xbmc.log("[Hiyori] {0}".format(msg), level=xbmc.LOGDEBUG)
 
-
 def notify(msg):
     xbmcgui.Dialog().notification(ADDON_NAME, msg, xbmcgui.NOTIFICATION_INFO, 4000)
-
 
 def get_params():
     raw = sys.argv[2] if len(sys.argv) > 2 else ""
     return parse_qs(raw.lstrip('?'))
-
 
 def save_rows(rows_dict):
     try:
@@ -90,7 +79,6 @@ def save_rows(rows_dict):
     except Exception as e:
         log("failed to save rows cache: {0}".format(e))
 
-
 def load_rows():
     try:
         with open(ROWS_FILE, 'r', encoding='utf-8') as f:
@@ -98,21 +86,18 @@ def load_rows():
     except Exception:
         return {}
 
-
 # ---------------- title/query cleanup ----------------
 
 def clean_release_title(name):
     """Strip season/episode markers and release-scene tags from a raw
-    filename/title. Ported as-is from the VLC extension's
-    guess_title_from_playing(), which was fixed after the auto-fill was
-    found to leave junk like '... S02E01 1080p BluRay Dual-Audio Opus 2 0
-    x265-GROUP' in the query, getting zero search hits."""
+    filename/title, so a search query like '... S02E01 1080p BluRay
+    Dual-Audio Opus 2 0 x265-GROUP' doesn't get zero search hits."""
     if not name:
         return name
-    name = re.sub(r'\.\w+$', '', name)          # extension
-    name = re.sub(r'\[[^\]]*\]', ' ', name)      # [tags]
-    name = re.sub(r'\([^)]*\)', ' ', name)       # (tags)
-    name = re.sub(r'[._]', ' ', name)            # dots/underscores -> spaces
+    name = re.sub(r'\.\w+$', '', name)  # extension
+    name = re.sub(r'\[[^\]]*\]', ' ', name)  # [tags]
+    name = re.sub(r'\([^)]*\)', ' ', name)  # (tags)
+    name = re.sub(r'[._]', ' ', name)  # dots/underscores -> spaces
 
     lower = name.lower()
     cut_at = None
@@ -134,11 +119,10 @@ def clean_release_title(name):
     if cut_at is not None:
         name = name[:cut_at]
 
-    name = re.sub(r'\s-\s*\d+.*$', '', name)          # trailing "- 05..." marker
+    name = re.sub(r'\s-\s*\d+.*$', '', name)  # trailing "- 05..." marker
     name = re.sub(r'[-–—]+\s*$', '', name)  # leftover trailing dash
     name = re.sub(r'\s+', ' ', name).strip()
     return name
-
 
 def extract_season_episode(text):
     """Pull a leading/embedded 'S01E02' style marker out of a string
@@ -155,11 +139,8 @@ def extract_season_episode(text):
     cleaned = clean_release_title(cleaned) or cleaned
     return cleaned, season, episode
 
-
 def pick_best_match(query, shows):
-    """Case-insensitive closest-title match. The original addon's fuzzy
-    matching had a case-sensitivity bug that made real, known shows
-    return nothing - guarded against here by lower-casing both sides."""
+    """Case-insensitive closest-title match."""
     if not shows:
         return None
     titles_lower = [s['title'].lower() for s in shows]
@@ -168,13 +149,11 @@ def pick_best_match(query, shows):
         return shows[titles_lower.index(close[0])]
     return shows[0]
 
-
 def get_allowed_languages(params):
     raw = params.get('languages', [''])[0]
     if not raw:
         return None
     return set(unquote(n) for n in raw.split(','))
-
 
 # ---------------- site access ----------------
 
@@ -189,7 +168,6 @@ def login(session, username, password):
     except Exception as e:
         log("login request failed: {0}".format(e))
         return False
-
 
 def search_site(session, query):
     try:
@@ -206,13 +184,11 @@ def search_site(session, query):
         results.append({"id": m.group(1), "title": html_mod.unescape(m.group(2))})
     return results
 
-
 def find_download_link(row_html):
     """Scans every <a> tag in a row and returns the href of whichever one
     is the real download button - identified by class containing
     'btn-primary' or an onclick starting with 'Download', not by exact
-    attribute-string match (attribute order/extra classes vary by page,
-    confirmed live on the current markup)."""
+    attribute-string match (attribute order/extra classes vary by page)."""
     for attrs in re.findall(r'<a\s+([^>]*?)>', row_html):
         cls_m = re.search(r'class="([^"]*)"', attrs)
         href_m = re.search(r'href="([^"]*)"', attrs)
@@ -224,10 +200,9 @@ def find_download_link(row_html):
             return href
     return None
 
-
 def parse_subtitle_rows(html_text):
-    """Content-based parsing (not fixed column index - column order has
-    drifted on this site before)."""
+    """Content-based parsing (not fixed column index - column order can
+    vary across anime pages)."""
     rows = []
     row_count = 0
     skipped = 0
@@ -268,7 +243,6 @@ def parse_subtitle_rows(html_text):
     log("parsed {0} <tr> rows, {1} usable, {2} skipped".format(row_count, len(rows), skipped))
     return rows
 
-
 def guess_extension(content_disposition, body_sample):
     m = re.search(r'filename\*?=[^\'"]*[\'"]?([^\'";\r\n]+)', content_disposition or "")
     if m:
@@ -283,7 +257,6 @@ def guess_extension(content_disposition, body_sample):
         return ".ass"
     return ".srt"
 
-
 # ---------------- Kodi-facing actions ----------------
 
 def append_subtitle(lang_name, flag_code, label2, url_params):
@@ -297,7 +270,6 @@ def append_subtitle(lang_name, flag_code, label2, url_params):
         "&".join("{0}={1}".format(k, requests.utils.quote(str(v))) for k, v in url_params.items())
     )
     xbmcplugin.addDirectoryItem(handle=HANDLE, url=url, listitem=listitem, isFolder=False)
-
 
 def handle_search(params, is_manual):
     username = ADDON.getSetting('username')
@@ -391,7 +363,6 @@ def handle_search(params, is_manual):
     save_rows(saved)
     log("listed {0} subtitle(s) for '{1}'".format(shown, best['title']))
 
-
 def handle_download(params):
     rid = params.get('rid', [None])[0]
     if rid is None:
@@ -405,8 +376,7 @@ def handle_download(params):
 
     if not row.get('internal', True):
         # external/forwarded subtitle - never auto-downloaded (it's hosted
-        # on another fansub site with its own separate login), same
-        # explicit policy as the original addon and the VLC extension
+        # on another fansub site with its own separate login)
         xbmcgui.Dialog().textviewer("External subtitle link (hiyori.cz)", row['href'])
         log("external subtitle link shown: {0}".format(row['href']))
         return
@@ -442,7 +412,6 @@ def handle_download(params):
     listitem = xbmcgui.ListItem(label=filename)
     xbmcplugin.addDirectoryItem(handle=HANDLE, url=filepath, listitem=listitem, isFolder=False)
 
-
 def run():
     try:
         params = get_params()
@@ -460,7 +429,6 @@ def run():
         log("unhandled exception: {0}\n{1}".format(e, traceback.format_exc()))
     finally:
         xbmcplugin.endOfDirectory(HANDLE)
-
 
 if __name__ == '__main__':
     run()
