@@ -16,7 +16,9 @@ Design choices carried over on purpose:
   "Download") - this avoids the single biggest recurring bug class
   on this site (column order isn't stable across anime pages).
 - External/forwarded subtitles are listed but never auto-downloaded -
-  selecting one shows the raw URL instead.
+  selecting one shows the raw URL instead. Their label shows the actual
+  fansub group's name (e.g. "[Kamui-Subs]"), not a generic "[EXTERNAL]",
+  so Jan can tell which of his other addons/sites actually has the file.
 - Heavy debug logging via log() - enable Kodi's debug log
   (Settings -> System -> Logging), reproduce, then grep kodi.log for
   "[Hiyori]" and paste the lines back for troubleshooting.
@@ -30,7 +32,7 @@ import re
 import sys
 import time
 import traceback
-from urllib.parse import parse_qs, unquote
+from urllib.parse import parse_qs, unquote, urlparse
 
 import requests
 import xbmc
@@ -59,6 +61,33 @@ HEADERS = {
 
 LANG_NAMES = {"CZ": "Czech", "SK": "Slovak"}
 LANG_FLAGS = {"CZ": "cs", "SK": "sk"}  # ISO 639-1 codes Kodi's flag art expects
+
+# External/forwarded subtitles point at the fansub group's own site rather
+# than a generic "[EXTERNAL]" label, so Jan can tell at a glance which of
+# his other addons/sites actually has the file (e.g. a Slime S4 row
+# forwarded to kamui-subs.cz shows "[Kamui-Subs]", not just "[EXTERNAL]").
+# Keyed by domain (without "www."); anything not in this map falls back to
+# a title-cased guess from the domain itself rather than a bare "External".
+EXTERNAL_SITE_NAMES = {
+    "kamui-subs.cz": "Kamui-Subs",
+    "wosir.cz": "WoSir",
+    "edna.cz": "Edna",
+    "titulky.com": "Titulky",
+    "premium.titulky.com": "Titulky",
+}
+
+
+def external_source_name(href):
+    try:
+        host = (urlparse(href).netloc or "").lower()
+    except Exception:
+        return "External"
+    if host.startswith("www."):
+        host = host[4:]
+    if host in EXTERNAL_SITE_NAMES:
+        return EXTERNAL_SITE_NAMES[host]
+    base = host.split(".")[0] if host else ""
+    return base.capitalize() if base else "External"
 
 # ---------------- small helpers ----------------
 
@@ -355,7 +384,7 @@ def handle_search(params, is_manual):
             continue
         rid = str(i)
         saved[rid] = row
-        prefix = "" if row['internal'] else "[EXTERNAL] "
+        prefix = "" if row['internal'] else "[{0}] ".format(external_source_name(row['href']))
         label2 = "{0}Ep {1} - {2}".format(prefix, row['ep'], row['title'])
         append_subtitle(lang_name, LANG_FLAGS.get(row['lang'], ''), label2, {"action": "download", "rid": rid})
         shown += 1
@@ -377,8 +406,9 @@ def handle_download(params):
     if not row.get('internal', True):
         # external/forwarded subtitle - never auto-downloaded (it's hosted
         # on another fansub site with its own separate login)
-        xbmcgui.Dialog().textviewer("External subtitle link (hiyori.cz)", row['href'])
-        log("external subtitle link shown: {0}".format(row['href']))
+        source = external_source_name(row['href'])
+        xbmcgui.Dialog().textviewer("External subtitle link - {0}".format(source), row['href'])
+        log("external subtitle link shown ({0}): {1}".format(source, row['href']))
         return
 
     username = ADDON.getSetting('username')
