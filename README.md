@@ -1,25 +1,27 @@
-# Kodi-Hiyori
+# Hiyori Subtitles - Kodi Subtitle Addon
 
-A Kodi subtitle addon (`service.subtitles.hiyori`) for hiyori.cz — Czech/Slovak anime subtitles.
+Kodi subtitle service addon for hiyori.cz — Czech/Slovak anime subtitles.
 
-## What it does
+Compatible with Kodi 19, 20, and 21.
 
-- Searches hiyori.cz using the show title from Kodi's video metadata (or a manual search)
-- Lists available subtitles, both direct downloads and external/forwarded ones (hosted on other fansub sites — shown as a link, not auto-downloaded)
-- Requires a hiyori.cz account, set in the addon's settings
+## Current Version
+service.subtitles.hiyori - 1.0.0
 
-## Installation
+## Installation Instructions
+Recommended: install through the [Highflight Subtitles Repository](https://github.com/KiritoSenpaiCZ/KiritoSenpaiCZ.github.io), which also handles updates.
 
-1. Download the repo as a zip, or build `service.subtitles.hiyori-1.0.0.zip` from this repo's contents
-2. In Kodi: **Add-ons → Install from zip file**, select the zip
-3. Open the addon's settings and enter your hiyori.cz username and password
+Manual install:
+1. Download `service.subtitles.hiyori-1.0.0.zip` from this repo (or build it from source)
+2. In Kodi: **Add-ons > Install from zip file**, select the zip
+
+## Setup Instructions
+1. In Kodi, open this addon's settings
+2. Enter your hiyori.cz username and password
 
 ## How it works
+- Searches hiyori.cz using the show title from Kodi's video metadata (or a manual search)
+- Lists available subtitles, including ones hosted on other fansub sites (shown as a link, not auto-downloaded)
+- Logs in fresh on every search/download — no session is cached
 
-Logs in fresh on every search/download (no session caching). Subtitle table parsing is content-based rather than tied to a fixed column layout, since the site's markup has shifted over time.
-
-## Related
-
-- [Kodi-Wosir](https://github.com/KiritoSenpaiCZ/Kodi-Wosir) — wosir.cz
-- [Kodi-Edna](https://github.com/KiritoSenpaiCZ/Kodi-Edna) — edna.cz
-- [VLC-Hiyori](https://github.com/KiritoSenpaiCZ/VLC-Hiyori) — a VLC extension version of this same addon
+## Issues
+Please open an issue in this repo with a description of the problem and, if possible, a Kodi debug log (Settings > System > Logging > Enable debug logging, then grep `kodi.log` for `[Hiyori]`).
