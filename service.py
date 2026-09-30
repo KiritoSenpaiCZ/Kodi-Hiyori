@@ -29,6 +29,7 @@ import html as html_mod
 import json
 import os
 import re
+import shutil
 import sys
 import time
 import traceback
@@ -61,6 +62,15 @@ HEADERS = {
 
 LANG_NAMES = {"CZ": "Czech", "SK": "Slovak"}
 LANG_FLAGS = {"CZ": "cs", "SK": "sk"}  # ISO 639-1 codes Kodi's flag art expects
+
+# Anything left behind in TEMP_DIR older than this gets swept on the next
+# run - a search+download round trip finishes in well under a minute, so
+# anything still there an hour later is leftover, not in-use.
+TEMP_MAX_AGE_SECONDS = 3600
+
+# Refuse an implausibly large download - subtitle files are small, so
+# hitting this means something's wrong (a huge unexpected response).
+MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024
 
 # External/forwarded subtitles point at the fansub group's own site rather
 # than a generic "[EXTERNAL]" label, so Jan can tell at a glance which of
@@ -114,6 +124,33 @@ def load_rows():
             return json.load(f)
     except Exception:
         return {}
+
+def cleanup_temp_dir():
+    """Sweep old downloaded subtitle files out of TEMP_DIR - these
+    accumulated forever before. The rows cache is kept (small, static-named
+    file managed by its own logic)."""
+    keep = {os.path.basename(ROWS_FILE)}
+    try:
+        now = time.time()
+        for name in os.listdir(TEMP_DIR):
+            if name in keep or not name.startswith('hiyori_'):
+                continue
+            path = os.path.join(TEMP_DIR, name)
+            try:
+                age = now - os.path.getmtime(path)
+            except OSError:
+                continue
+            if age < TEMP_MAX_AGE_SECONDS:
+                continue
+            try:
+                if os.path.isdir(path):
+                    shutil.rmtree(path, ignore_errors=True)
+                else:
+                    os.remove(path)
+            except OSError as e:
+                log("cleanup: couldn't remove {0}: {1}".format(path, e))
+    except Exception as e:
+        log("cleanup_temp_dir failed: {0}".format(e))
 
 # ---------------- title/query cleanup ----------------
 
@@ -427,6 +464,17 @@ def handle_download(params):
         notify("Download failed (see debug log).")
         return
 
+    if not content or content.lstrip()[:1] == b'<':
+        notify("Download failed - unexpected response (see debug log). Try again in a moment.")
+        log("download got empty/HTML body for ep {0} [{1}]".format(row.get('ep'), row.get('lang')))
+        return
+
+    if len(content) > MAX_DOWNLOAD_BYTES:
+        notify("Download refused - file is larger than expected (see debug log).")
+        log("download refused: {0} bytes exceeds MAX_DOWNLOAD_BYTES {1}".format(
+            len(content), MAX_DOWNLOAD_BYTES))
+        return
+
     ext = guess_extension(content_disposition, content[:200])
     filename = "hiyori_ep{0}_{1}_{2}{3}".format(row['ep'], row['lang'], int(time.time()), ext)
     filepath = os.path.join(TEMP_DIR, filename)
@@ -444,6 +492,7 @@ def handle_download(params):
 
 def run():
     try:
+        cleanup_temp_dir()
         params = get_params()
         action = params.get('action', [''])[0]
         log("action={0} params={1}".format(action, params))
