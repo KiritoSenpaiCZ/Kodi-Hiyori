@@ -91,13 +91,29 @@ def external_source_name(href):
     try:
         host = (urlparse(href).netloc or "").lower()
     except Exception:
-        return "External"
+        return L("External", "Externí")
     if host.startswith("www."):
         host = host[4:]
     if host in EXTERNAL_SITE_NAMES:
         return EXTERNAL_SITE_NAMES[host]
     base = host.split(".")[0] if host else ""
-    return base.capitalize() if base else "External"
+    return base.capitalize() if base else L("External", "Externí")
+
+# >>> shared block "kodi_lang" - edit dev/shared/kodi_lang.py in KiritoSenpaiCZ.github.io, then run dev/sync.py
+# The addon's messages are in Czech when Kodi's language is Czech or Slovak,
+# English otherwise. L("english", "czech", *args) picks one and fills in
+# {0}-style placeholders like str.format.
+try:
+    _UI_LANG = xbmc.getLanguage(xbmc.ISO_639_1)
+except Exception:
+    _UI_LANG = ''
+
+
+def L(en, cs, *args):
+    text = cs if _UI_LANG in ('cs', 'sk') else en
+    return text.format(*args) if args else text
+# <<< shared block "kodi_lang"
+
 
 # ---------------- small helpers ----------------
 
@@ -399,7 +415,7 @@ def handle_search(params, is_manual):
     username = ADDON.getSetting('username')
     password = ADDON.getSetting('password')
     if not username or not password:
-        notify("Set your hiyori.cz username/password in the addon settings.")
+        notify(L('Set your hiyori.cz username/password in the addon settings.', 'Nastavte své jméno a heslo k hiyori.cz v nastavení doplňku.'))
         ADDON.openSettings()
         return
 
@@ -443,7 +459,7 @@ def handle_search(params, is_manual):
 
     session = requests.Session()
     if not login(session, username, password):
-        notify("Hiyori.cz login failed - check username/password in addon settings.")
+        notify(L('Hiyori.cz login failed - check username/password in addon settings.', 'Přihlášení k hiyori.cz selhalo - zkontrolujte jméno a heslo v nastavení doplňku.'))
         return
 
     shows = search_site(session, query)
@@ -490,19 +506,19 @@ def handle_search(params, is_manual):
 def handle_download(params):
     rid = params.get('rid', [None])[0]
     if rid is None:
-        notify("Nothing to download.")
+        notify(L('Nothing to download.', 'Není co stáhnout.'))
         return
     rows = load_rows()
     row = rows.get(rid)
     if not row:
-        notify("Subtitle info expired - please search again.")
+        notify(L('Subtitle info expired - please search again.', 'Údaje o titulcích vypršely - vyhledejte prosím znovu.'))
         return
 
     if not row.get('internal', True):
         # external/forwarded subtitle - never auto-downloaded (it's hosted
         # on another fansub site with its own separate login)
         source = external_source_name(row['href'])
-        xbmcgui.Dialog().textviewer("External subtitle link - {0}".format(source), row['href'])
+        xbmcgui.Dialog().textviewer(L('External subtitle link - {0}', 'Odkaz na externí titulky - {0}', source), row['href'])
         log("external subtitle link shown ({0}): {1}".format(source, row['href']))
         return
 
@@ -510,7 +526,7 @@ def handle_download(params):
     password = ADDON.getSetting('password')
     session = requests.Session()
     if not login(session, username, password):
-        notify("Login failed - check username/password in addon settings.")
+        notify(L('Login failed - check username/password in addon settings.', 'Přihlášení selhalo - zkontrolujte jméno a heslo v nastavení doplňku.'))
         return
 
     try:
@@ -519,16 +535,16 @@ def handle_download(params):
         content_disposition = resp.headers.get('Content-Disposition', '')
     except Exception as e:
         log("download failed: {0}".format(e))
-        notify("Download failed (see debug log).")
+        notify(L('Download failed (see debug log).', 'Stažení selhalo (podrobnosti v logu).'))
         return
 
     if not content or content.lstrip()[:1] == b'<':
-        notify("Download failed - unexpected response (see debug log). Try again in a moment.")
+        notify(L('Download failed - unexpected response (see debug log). Try again in a moment.', 'Stažení selhalo - neočekávaná odpověď (podrobnosti v logu). Zkuste to za chvíli znovu.'))
         log("download got empty/HTML body for ep {0} [{1}]".format(row.get('ep'), row.get('lang')))
         return
 
     if len(content) > MAX_DOWNLOAD_BYTES:
-        notify("Download refused - file is larger than expected (see debug log).")
+        notify(L('Download refused - file is larger than expected (see debug log).', 'Stažení odmítnuto - soubor je větší, než by měl být (podrobnosti v logu).'))
         log("download refused: {0} bytes exceeds MAX_DOWNLOAD_BYTES {1}".format(
             len(content), MAX_DOWNLOAD_BYTES))
         return
@@ -541,7 +557,7 @@ def handle_download(params):
             f.write(content)
     except Exception as e:
         log("failed to write subtitle file: {0}".format(e))
-        notify("Downloaded but couldn't save the file (see debug log).")
+        notify(L("Downloaded but couldn't save the file (see debug log).", 'Staženo, ale soubor se nepodařilo uložit (podrobnosti v logu).'))
         return
 
     remember_owner(filepath)
