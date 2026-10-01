@@ -63,6 +63,10 @@ LANG_FLAGS = {"CZ": "cs", "SK": "sk"}  # ISO 639-1 codes Kodi's flag art expects
 # run - a search+download round trip finishes in well under a minute, so
 # anything still there an hour later is leftover, not in-use.
 TEMP_MAX_AGE_SECONDS = 3600
+# temp-folder entries this addon creates start with TEMP_FILE_PREFIX;
+# KEEP_FILES are never swept
+TEMP_FILE_PREFIX = 'hiyori_'
+KEEP_FILES = {os.path.basename(ROWS_FILE), os.path.basename(OWNERS_FILE)}
 
 # Refuse an implausibly large download - subtitle files are small, so
 # hitting this means something's wrong (a huge unexpected response).
@@ -121,6 +125,7 @@ def load_rows():
     except Exception:
         return {}
 
+# >>> shared block "kodi_temp" - edit dev/shared/kodi_temp.py in KiritoSenpaiCZ.github.io, then run dev/sync.py
 def current_video():
     """Path of the video Kodi has loaded - playing OR paused - else None.
     (Player.Playing alone isn't enough: it's false while paused.)"""
@@ -168,17 +173,17 @@ def remember_owner(path):
 
 
 def cleanup_temp_dir():
-    """Sweep old downloads out of TEMP_DIR. Kept: the small caches managed by their own logic, and every
-    subtitle belonging to the video Kodi currently has loaded - playing or
-    paused - however old it is, so a long pause can't delete a subtitle
-    that's still in use."""
-    keep = {os.path.basename(ROWS_FILE), os.path.basename(OWNERS_FILE)}
+    """Sweep old downloads out of TEMP_DIR. Kept: KEEP_FILES (small caches
+    managed by their own logic), and every subtitle belonging to the video
+    Kodi currently has loaded - playing or paused - however old it is, so a
+    long pause can't delete a subtitle that's still in use."""
+    keep = KEEP_FILES
     owners = _read_owners()
     video = current_video()
     try:
         now = time.time()
         for name in os.listdir(TEMP_DIR):
-            if name in keep or not name.startswith('hiyori_'):
+            if name in keep or not name.startswith(TEMP_FILE_PREFIX):
                 continue
             if video and owners.get(name) == video:
                 continue
@@ -202,6 +207,8 @@ def cleanup_temp_dir():
             _write_owners(still_there)
     except Exception as e:
         log("cleanup_temp_dir failed: {0}".format(e))
+# <<< shared block "kodi_temp"
+
 
 # ---------------- title/query cleanup ----------------
 
