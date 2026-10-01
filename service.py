@@ -1,27 +1,22 @@
 # -*- coding: utf-8 -*-
 """
-Hiyori.cz Subtitle Downloader - Kodi subtitle service addon.
+Hiyori.cz Subtitles - Kodi subtitle service addon.
 
-Reuses the site-scraping logic proven live in the hiyori.lua VLC
-extension (this addon's Python port of that same logic).
-
-Design choices carried over on purpose:
-- No session/login caching - logs in fresh on every search and every
-  download. Simplicity over performance.
+Site notes:
+- Logs in fresh on every search and every download (no session caching).
 - Subtitle table parsing is content-based, not column-index-based
   (language cell = exact "CZ"/"SK" text; episode number + episode
   title = the td pair where a short bare-digit td is immediately
   followed by a title td; download link = whichever <a> in the row
   has "btn-primary" in its class or an onclick starting with
-  "Download") - this avoids the single biggest recurring bug class
-  on this site (column order isn't stable across anime pages).
-- External/forwarded subtitles are listed but never auto-downloaded -
+  "Download"), because the column order isn't stable across anime pages.
+- External/forwarded subtitles are listed but never downloaded -
   selecting one shows the raw URL instead. Their label shows the actual
   fansub group's name (e.g. "[Kamui-Subs]"), not a generic "[EXTERNAL]",
-  so Jan can tell which of his other addons/sites actually has the file.
-- Heavy debug logging via log() - enable Kodi's debug log
-  (Settings -> System -> Logging), reproduce, then grep kodi.log for
-  "[Hiyori]" and paste the lines back for troubleshooting.
+  so you can tell which site has the file.
+
+Debugging: enable Kodi's debug log (Settings -> System -> Logging),
+reproduce, then look for "[Hiyori]" lines in kodi.log.
 """
 
 import difflib
@@ -74,9 +69,9 @@ TEMP_MAX_AGE_SECONDS = 3600
 MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024
 
 # External/forwarded subtitles point at the fansub group's own site rather
-# than a generic "[EXTERNAL]" label, so Jan can tell at a glance which of
-# his other addons/sites actually has the file (e.g. a Slime S4 row
-# forwarded to kamui-subs.cz shows "[Kamui-Subs]", not just "[EXTERNAL]").
+# than a generic "[EXTERNAL]" label, so you can tell at a glance which site
+# actually has the file (e.g. a row forwarded to kamui-subs.cz shows
+# "[Kamui-Subs]", not just "[EXTERNAL]").
 # Keyed by domain (without "www."); anything not in this map falls back to
 # a title-cased guess from the domain itself rather than a bare "External".
 EXTERNAL_SITE_NAMES = {
@@ -157,8 +152,7 @@ def _write_owners(owners):
 def remember_owner(path):
     """Record which video a delivered subtitle belongs to, so
     cleanup_temp_dir() never deletes it while that video is still loaded
-    (e.g. paused for more than an hour) - suggested by Hanabi's API
-    maintainer."""
+    (e.g. paused for more than an hour)."""
     video = current_video()
     if not video:
         return
@@ -174,8 +168,7 @@ def remember_owner(path):
 
 
 def cleanup_temp_dir():
-    """Sweep old downloads out of TEMP_DIR (they used to accumulate
-    forever). Kept: the small caches managed by their own logic, and every
+    """Sweep old downloads out of TEMP_DIR. Kept: the small caches managed by their own logic, and every
     subtitle belonging to the video Kodi currently has loaded - playing or
     paused - however old it is, so a long pause can't delete a subtitle
     that's still in use."""
