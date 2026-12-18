@@ -1,17 +1,24 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<addon id="service.subtitles.hiyori" name="Hiyori Subtitles" version="1.2.1" provider-name="Highflight Studio">
+<addon id="service.subtitles.hiyori" name="Hiyori Subtitles" version="2.0.0" provider-name="Highflight Studio">
     <requires>
         <import addon="xbmc.python" version="3.0.0"/>
         <import addon="script.module.requests" version="2.22.0"/>
     </requires>
     <extension point="xbmc.subtitle.module" library="service.py"/>
     <extension point="xbmc.addon.metadata">
-        <summary lang="en_GB">Hiyori.cz subtitles for anime</summary>
-        <summary lang="cs_CZ">Titulky k anime z Hiyori.cz</summary>
-        <description lang="en_GB">Searches and downloads Czech/Slovak anime subtitles from hiyori.cz. Requires a hiyori.cz account - set your username and password in this addon's settings. External/forwarded subtitles (hosted on other fansub sites) are listed but not auto-downloaded - each is labelled with the actual site that has it (e.g. "Kamui-Subs"), and selecting one shows the link instead.</description>
-        <description lang="cs_CZ">Vyhledává a stahuje české a slovenské titulky k anime z hiyori.cz. Vyžaduje účet na hiyori.cz - jméno a heslo zadejte v nastavení doplňku. Externí titulky (umístěné na jiných fansub webech) se zobrazí, ale nestahují se automaticky - každé jsou označené webem, kde jsou (např. „Kamui-Subs“), a po výběru se zobrazí odkaz.</description>
-        <disclaimer lang="en_GB">Requires a hiyori.cz account, entered in this addon's settings.</disclaimer>
-        <disclaimer lang="cs_CZ">Vyžaduje účet na hiyori.cz, zadaný v nastavení doplňku.</disclaimer>
+        <summary lang="en_GB">Hiyori.cz subtitles for anime (official API)</summary>
+        <summary lang="cs_CZ">Titulky k anime z Hiyori.cz (oficiální API)</summary>
+        <description lang="en_GB">Searches and downloads Czech and Slovak anime subtitles through the official Hiyori API. External subtitles open in your web browser.</description>
+        <description lang="cs_CZ">Vyhledává a stahuje české a slovenské titulky k anime přes oficiální API Hiyori. Externí titulky se otevřou v prohlížeči.</description>
+        <disclaimer lang="en_GB">Requires a hiyori.cz account with API access enabled, entered in this addon's settings.</disclaimer>
+        <disclaimer lang="cs_CZ">Vyžaduje účet na hiyori.cz s povoleným přístupem k API, zadaný v nastavení doplňku.</disclaimer>
+        <news>- Uses the official Hiyori API instead of reading the website; needs a hiyori.cz account with API access
+- Finds the show by its MyAnimeList ID when the player provides one
+- Czech and Slovak subtitles are shown together, the language you asked for first
+- Subtitles Hiyori only links to on another fansub group's website are shown as "External" and open in your web browser
+- Short Hiyori request limits are waited out automatically</news>
+        <website>https://hiyori.cz</website>
+        <source>https://github.com/KiritoSenpaiCZ/KiritoSenpaiCZ.github.io</source>
         <platform>all</platform>
         <license>All Rights Reserved</license>
         <assets>

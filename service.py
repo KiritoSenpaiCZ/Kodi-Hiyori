@@ -1,30 +1,32 @@
 # -*- coding: utf-8 -*-
 """
-Hiyori.cz Subtitles - Kodi subtitle service addon.
+Hiyori.cz Subtitles - Kodi subtitle service addon, using the official
+Hiyori API (https://api.hiyori.cz/scalar/v2/).
 
-Site notes:
-- Logs in fresh on every search and every download (no session caching).
-- Subtitle table parsing is content-based, not column-index-based
-  (language cell = exact "CZ"/"SK" text; episode number + episode
-  title = the td pair where a short bare-digit td is immediately
-  followed by a title td; download link = whichever <a> in the row
-  has "btn-primary" in its class or an onclick starting with
-  "Download"), because the column order isn't stable across anime pages.
-- External/forwarded subtitles are listed but never downloaded -
-  selecting one shows the raw URL instead. Their label shows the actual
-  fansub group's name (e.g. "[Kamui-Subs]"), not a generic "[EXTERNAL]",
-  so you can tell which site has the file.
+API notes:
+- The account needs API access enabled on hiyori.cz, with the scopes
+  anime.read, subtitles.read and subtitles.download.
+- Login: username + password -> API key (valid 3 months) -> access token
+  (valid 30 minutes). Both are kept in the addon's profile folder and
+  renewed when they stop working.
+- Rate limit: 30 requests a minute (429 with Retry-After when exceeded);
+  short waits are waited out automatically, see api_call().
+- The show is looked up by its MyAnimeList ID when the playing item has
+  one (Otaku sets it), otherwise by name.
+- Hiyori also lists other fansubs' subtitles that are only available on
+  their own website ("external"); those can't be downloaded through the
+  API, so choosing one opens that page in the web browser.
 
 Debugging: enable Kodi's debug log (Settings -> System -> Logging),
 reproduce, then look for "[Hiyori]" lines in kodi.log.
 """
 
 import difflib
-import html as html_mod
 import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import time
 import traceback
@@ -40,6 +42,7 @@ import xbmcvfs
 ADDON = xbmcaddon.Addon()
 ADDON_ID = ADDON.getAddonInfo('id')
 ADDON_NAME = ADDON.getAddonInfo('name')
+ADDON_VERSION = ADDON.getAddonInfo('version')
 
 PROFILE = xbmcvfs.translatePath(ADDON.getAddonInfo('profile'))
 TEMP_DIR = xbmcvfs.translatePath(os.path.join(PROFILE, 'temp', ''))
@@ -47,14 +50,19 @@ if not xbmcvfs.exists(TEMP_DIR):
     xbmcvfs.mkdirs(TEMP_DIR)
 ROWS_FILE = os.path.join(TEMP_DIR, 'hiyori_rows.json')
 OWNERS_FILE = os.path.join(TEMP_DIR, 'hiyori_owners.json')
+AUTH_FILE = os.path.join(PROFILE, 'hiyori_auth.json')
 
 HANDLE = int(sys.argv[1])
 
-BASE_URL = "https://hiyori.cz"
+API_BASE = "https://api.hiyori.cz/v2"
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                  "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+    "User-Agent": "HiyoriSubtitles-Kodi/{0}".format(ADDON_VERSION),
+    "Accept": "application/json",
 }
+# the access token is valid for 30 minutes; renew it a bit earlier
+TOKEN_LIFETIME_SECONDS = 25 * 60
+PAGE_SIZE = 50
+MAX_PAGES = 10
 
 LANG_NAMES = {"CZ": "Czech", "SK": "Slovak"}
 LANG_FLAGS = {"CZ": "cs", "SK": "sk"}  # ISO 639-1 codes Kodi's flag art expects
@@ -72,32 +80,9 @@ KEEP_FILES = {os.path.basename(ROWS_FILE), os.path.basename(OWNERS_FILE)}
 # hitting this means something's wrong (a huge unexpected response).
 MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024
 
-# External/forwarded subtitles point at the fansub group's own site rather
-# than a generic "[EXTERNAL]" label, so you can tell at a glance which site
-# actually has the file (e.g. a row forwarded to kamui-subs.cz shows
-# "[Kamui-Subs]", not just "[EXTERNAL]").
-# Keyed by domain (without "www."); anything not in this map falls back to
-# a title-cased guess from the domain itself rather than a bare "External".
-EXTERNAL_SITE_NAMES = {
-    "kamui-subs.cz": "Kamui-Subs",
-    "wosir.cz": "WoSir",
-    "edna.cz": "Edna",
-    "titulky.com": "Titulky",
-    "premium.titulky.com": "Titulky",
-}
-
-
-def external_source_name(href):
-    try:
-        host = (urlparse(href).netloc or "").lower()
-    except Exception:
-        return L("External", "Externí")
-    if host.startswith("www."):
-        host = host[4:]
-    if host in EXTERNAL_SITE_NAMES:
-        return EXTERNAL_SITE_NAMES[host]
-    base = host.split(".")[0] if host else ""
-    return base.capitalize() if base else L("External", "Externí")
+# A rate-limit wait up to this long (seconds) is waited out automatically,
+# then the request is tried once more; longer waits are reported instead.
+MAX_RATE_LIMIT_WAIT = 60
 
 # >>> shared block "kodi_lang" - edit dev/shared/kodi_lang.py in KiritoSenpaiCZ.github.io, then run dev/sync.py
 # The addon's messages are in Czech when Kodi's language is Czech or Slovak,
@@ -114,30 +99,30 @@ def L(en, cs, *args):
     return text.format(*args) if args else text
 # <<< shared block "kodi_lang"
 
-
 # ---------------- small helpers ----------------
 
 def log(msg):
     xbmc.log("[Hiyori] {0}".format(msg), level=xbmc.LOGDEBUG)
 
 def notify(msg):
-    xbmcgui.Dialog().notification(ADDON_NAME, msg, xbmcgui.NOTIFICATION_INFO, 4000)
+    xbmcgui.Dialog().notification(ADDON_NAME, msg, xbmcgui.NOTIFICATION_INFO, 5000)
 
 def get_params():
     raw = sys.argv[2] if len(sys.argv) > 2 else ""
     return parse_qs(raw.lstrip('?'))
 
-def save_rows(rows_dict):
+def save_json(path, data):
     try:
-        with open(ROWS_FILE, 'w', encoding='utf-8') as f:
-            json.dump(rows_dict, f)
+        with open(path, 'w', encoding='utf-8') as f:
+            json.dump(data, f)
     except Exception as e:
-        log("failed to save rows cache: {0}".format(e))
+        log("failed to save {0}: {1}".format(path, e))
 
-def load_rows():
+def load_json(path):
     try:
-        with open(ROWS_FILE, 'r', encoding='utf-8') as f:
-            return json.load(f)
+        with open(path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
     except Exception:
         return {}
 
@@ -225,7 +210,6 @@ def cleanup_temp_dir():
         log("cleanup_temp_dir failed: {0}".format(e))
 # <<< shared block "kodi_temp"
 
-
 # >>> shared block "kodi_titles" - edit dev/shared/kodi_titles.py in KiritoSenpaiCZ.github.io, then run dev/sync.py
 def split_season_title(title):
     """Strips a season / cour ending from a show title and returns
@@ -251,7 +235,6 @@ def split_season_title(title):
     return (base or title), season
 # <<< shared block "kodi_titles"
 
-
 # >>> shared block "kodi_season_pick" - edit dev/shared/kodi_season_pick.py in KiritoSenpaiCZ.github.io, then run dev/sync.py
 def keep_wanted_season(items, season, titles_of):
     """Keeps the site entries whose own title names the wanted season (a
@@ -265,7 +248,6 @@ def keep_wanted_season(items, season, titles_of):
                    for t in titles_of(item) if t)]
     return kept or items
 # <<< shared block "kodi_season_pick"
-
 
 # ---------------- title/query cleanup ----------------
 
@@ -320,123 +302,259 @@ def extract_season_episode(text):
     cleaned = clean_release_title(cleaned) or cleaned
     return cleaned, season, episode
 
-def pick_best_match(query, shows):
-    """Case-insensitive closest-title match."""
-    if not shows:
-        return None
-    titles_lower = [s['title'].lower() for s in shows]
-    close = difflib.get_close_matches(query.lower(), titles_lower, n=1, cutoff=0.0)
-    if close:
-        return shows[titles_lower.index(close[0])]
-    return shows[0]
-
 def get_allowed_languages(params):
     raw = params.get('languages', [''])[0]
     if not raw:
         return None
     return set(unquote(n) for n in raw.split(','))
 
-# ---------------- site access ----------------
+def anime_names(anime):
+    names = anime.get('names') or {}
+    return [n for n in (names.get('romaji'), names.get('english'), names.get('czech'),
+                        names.get('slovak')) if n]
 
-def login(session, username, password):
+def anime_title(anime):
+    names = anime_names(anime)
+    return names[0] if names else "#{0}".format(anime.get('id'))
+
+def pick_best_anime(query, animes):
+    """Closest name match (case-insensitive) over every name the anime has."""
+    if not animes:
+        return None
+    best, best_ratio = animes[0], -1.0
+    q = query.lower()
+    for a in animes:
+        for name in anime_names(a):
+            ratio = difflib.SequenceMatcher(None, q, name.lower()).ratio()
+            if ratio > best_ratio:
+                best, best_ratio = a, ratio
+    return best
+
+def playing_mal_id():
+    """MyAnimeList ID of the playing item, if the addon that started it set
+    one (Otaku does)."""
     try:
-        resp = session.post(
-            "{0}/account/login".format(BASE_URL),
-            data={"username": username, "Password": password, "remember_me": "1"},
-            headers=HEADERS, timeout=15
-        )
-        return resp.status_code < 400
+        tag = xbmc.Player().getVideoInfoTag()
+        value = tag.getUniqueID('mal_id')
+        if value and str(value).isdigit():
+            return int(value)
     except Exception as e:
-        log("login request failed: {0}".format(e))
-        return False
-
-def search_site(session, query):
+        log("no unique ID from the info tag: {0}".format(e))
     try:
-        resp = session.get(
-            "{0}/rozcestnik".format(BASE_URL),
-            params={"nazev": query}, headers=HEADERS, timeout=15
-        )
-        html_text = resp.text
-    except Exception as e:
-        log("search request failed: {0}".format(e))
-        return []
-    results = []
-    for m in re.finditer(r'href="/anime/(\d+)"\s+title="([^"]+)"', html_text):
-        results.append({"id": m.group(1), "title": html_mod.unescape(m.group(2))})
-    return results
-
-def find_download_link(row_html):
-    """Scans every <a> tag in a row and returns the href of whichever one
-    is the real download button - identified by class containing
-    'btn-primary' or an onclick starting with 'Download', not by exact
-    attribute-string match (attribute order/extra classes vary by page)."""
-    for attrs in re.findall(r'<a\s+([^>]*?)>', row_html):
-        cls_m = re.search(r'class="([^"]*)"', attrs)
-        href_m = re.search(r'href="([^"]*)"', attrs)
-        onclick_m = re.search(r'onclick="([^"]*)"', attrs)
-        cls = cls_m.group(1) if cls_m else ""
-        href = href_m.group(1) if href_m else None
-        onclick = onclick_m.group(1) if onclick_m else ""
-        if href and ("btn-primary" in cls or onclick.startswith("Download")):
-            return href
+        value = xbmc.getInfoLabel('VideoPlayer.UniqueID(mal_id)')
+        if value and value.isdigit():
+            return int(value)
+    except Exception:
+        pass
     return None
 
-def parse_subtitle_rows(html_text):
-    """Content-based parsing (not fixed column index - column order can
-    vary across anime pages)."""
-    rows = []
-    row_count = 0
-    skipped = 0
-    for row_html in re.findall(r'<tr.*?</tr>', html_text, re.DOTALL):
-        row_count += 1
-        lang_m = re.search(r'<td[^>]*>\s*(CZ|SK)\s*</td>', row_html)
-        lang = lang_m.group(1) if lang_m else None
+# ---------------- Hiyori API ----------------
 
-        # episode number + episode title: the title td always sits directly
-        # after the short bare-digit episode-number td
-        ep_title_m = re.search(
-            r'<td[^>]*>\s*(\d{1,3})\s*</td>\s*<td[^>]*>\s*(.*?)\s*</td>',
-            row_html, re.DOTALL
-        )
-        ep = ep_title_m.group(1) if ep_title_m else "?"
-        title = "?"
-        if ep_title_m:
-            title = html_mod.unescape(re.sub(r'<[^>]+>', '', ep_title_m.group(2))).strip() or "?"
+class HiyoriError(Exception):
+    """An API failure with a message meant for the user."""
 
-        href = find_download_link(row_html)
 
-        if not lang or not href:
-            skipped += 1
-            log("skipped row {0} (lang={1} href={2})".format(row_count, lang, href))
-            continue
-
-        internal = href.startswith("/anime/downloadsubtitles")
-        rows.append({
-            "ep": ep,
-            "lang": lang,
-            "title": title,
-            "href": (BASE_URL + href) if internal else href,
-            "internal": internal,
-        })
-        log("row {0} OK: ep={1} lang={2} title={3} internal={4}".format(
-            row_count, ep, lang, title, internal))
-
-    log("parsed {0} <tr> rows, {1} usable, {2} skipped".format(row_count, len(rows), skipped))
-    return rows
-
-def guess_extension(content_disposition, body_sample):
-    m = re.search(r'filename\*?=[^\'"]*[\'"]?([^\'";\r\n]+)', content_disposition or "")
-    if m:
-        ext_m = re.search(r'\.([A-Za-z]+)$', m.group(1))
-        if ext_m:
-            return "." + ext_m.group(1)
+def api_request(method, path, token=None, params=None, body=None, raw=False):
+    """One API call. Returns (status, json or bytes, response headers);
+    status 0 means the request itself failed."""
+    headers = dict(HEADERS)
+    if token:
+        headers["Authorization"] = "Bearer " + token
     try:
-        sample_text = body_sample.decode('utf-8', 'ignore')
+        resp = requests.request(method, API_BASE + path, headers=headers, params=params,
+                                json=body, timeout=20)
+    except Exception as e:
+        log("{0} {1} failed: {2}".format(method, path, e))
+        return 0, None, {}
+    if raw and resp.status_code == 200:
+        return resp.status_code, resp.content, resp.headers
+    try:
+        data = resp.json()
     except Exception:
-        sample_text = ""
-    if sample_text.strip().startswith("[Script Info]"):
-        return ".ass"
-    return ".srt"
+        data = None
+    if resp.status_code != 200:
+        log("{0} {1} -> {2} {3}".format(method, path, resp.status_code, (resp.text or '')[:300]))
+    return resp.status_code, data, resp.headers
+
+
+def retry_after(headers):
+    """Seconds to wait from a Retry-After header (60 when missing or unreadable)."""
+    try:
+        return max(1, int(float((headers or {}).get('Retry-After'))))
+    except (TypeError, ValueError):
+        return 60
+
+
+def api_call(method, path, **kwargs):
+    """api_request() that waits out a short rate limit (Retry-After up to
+    MAX_RATE_LIMIT_WAIT) and tries once more; a longer or repeated limit
+    becomes a HiyoriError telling the user how long to wait."""
+    status, data, headers = api_request(method, path, **kwargs)
+    if status == 429:
+        wait = retry_after(headers)
+        if wait <= MAX_RATE_LIMIT_WAIT:
+            notify(L('Hiyori request limit reached - waiting {0} s...',
+                     'Dosažen limit dotazů na Hiyori - čekám {0} s...', wait))
+            log("HTTP 429 on {0}, waiting {1}s, then retrying once".format(path, wait))
+            xbmc.sleep(wait * 1000)
+            status, data, headers = api_request(method, path, **kwargs)
+        if status == 429:
+            raise HiyoriError(L('Hiyori request limit reached - try again in {0} s.',
+                                'Dosažen limit dotazů na Hiyori - zkuste to znovu za {0} s.', retry_after(headers)))
+    return status, data, headers
+
+
+class Hiyori(object):
+    """API session: keeps the API key and access token in AUTH_FILE."""
+
+    def __init__(self, username, password):
+        self.username = username
+        self.password = password
+        auth = load_json(AUTH_FILE)
+        if auth.get('username') != username:
+            auth = {}
+        self.auth = auth
+        self.last_headers = {}
+
+    def _save(self):
+        self.auth['username'] = self.username
+        save_json(AUTH_FILE, self.auth)
+
+    def _new_api_key(self):
+        status, data, headers = api_call('POST', '/login/get-api-key',
+                                         body={"username": self.username, "password": self.password})
+        if status == 0:
+            raise HiyoriError(L("Couldn't reach Hiyori (see debug log).", 'Nepodařilo se spojit s Hiyori (podrobnosti v logu).'))
+        if status != 200 or not data or not data.get('success'):
+            raise HiyoriError(L('Hiyori login failed - check your username/password, and that API access is enabled in your Hiyori profile.',
+                                'Přihlášení k Hiyori selhalo - zkontrolujte jméno a heslo a že máte v profilu na Hiyori povolený přístup k API.'))
+        key = (data.get('data') or {}).get('api_key')
+        if not key:
+            raise HiyoriError(L('Hiyori returned no API key (see debug log).', 'Hiyori nevrátilo API klíč (podrobnosti v logu).'))
+        self.auth = {'api_key': key}
+        self._save()
+        log("got a new API key (expires {0})".format((data.get('data') or {}).get('expiration_date')))
+        return key
+
+    def _new_token(self):
+        for attempt in (1, 2):
+            key = self.auth.get('api_key') or self._new_api_key()
+            status, data, headers = api_call('POST', '/login/token', body={"api_key": key})
+            if status == 200 and data and data.get('success') and (data.get('data') or {}).get('token'):
+                info = data['data']
+                self.auth['token'] = info['token']
+                self.auth['token_until'] = time.time() + TOKEN_LIFETIME_SECONDS
+                self._save()
+                log("new access token, scopes: {0}".format(info.get('scopes')))
+                return info['token']
+            if status == 0:
+                raise HiyoriError(L("Couldn't reach Hiyori (see debug log).", 'Nepodařilo se spojit s Hiyori (podrobnosti v logu).'))
+            # the stored key may have expired or been replaced - get a fresh one once
+            self.auth.pop('api_key', None)
+        raise HiyoriError(L('Hiyori refused the API key - check that API access is enabled in your Hiyori profile.',
+                            'Hiyori odmítlo API klíč - zkontrolujte, že máte v profilu na Hiyori povolený přístup k API.'))
+
+    def token(self):
+        if self.auth.get('token') and self.auth.get('token_until', 0) > time.time():
+            return self.auth['token']
+        return self._new_token()
+
+    def get(self, path, params=None, raw=False):
+        """GET with the access token. Returns (status, json or bytes);
+        a 401 renews the token once, 403 becomes HiyoriError."""
+        status, data, headers = api_call('GET', path, token=self.token(), params=params, raw=raw)
+        if status == 401:
+            self.auth.pop('token', None)
+            status, data, headers = api_call('GET', path, token=self.token(), params=params, raw=raw)
+        self.last_headers = headers or {}
+        if status == 403:
+            raise HiyoriError(L('Hiyori denied access - your account is missing an API permission (anime.read, subtitles.read, subtitles.download).',
+                                'Hiyori odmítlo přístup - vašemu účtu chybí oprávnění k API (anime.read, subtitles.read, subtitles.download).'))
+        if status == 0:
+            raise HiyoriError(L("Couldn't reach Hiyori (see debug log).", 'Nepodařilo se spojit s Hiyori (podrobnosti v logu).'))
+        return status, data
+
+    def get_pages(self, path, params=None):
+        """All items of a paged list (up to MAX_PAGES pages)."""
+        items = []
+        params = dict(params or {})
+        params['page_size'] = PAGE_SIZE
+        for page in range(1, MAX_PAGES + 1):
+            params['page'] = page
+            status, data = self.get(path, params=params)
+            if status != 200 or not data:
+                break
+            items.extend(data.get('data') or [])
+            if not (data.get('pagination') or {}).get('has_next'):
+                break
+        return items
+
+    def anime_by_mal(self, mal_id):
+        status, data = self.get('/anime/mal/{0}'.format(mal_id))
+        if status == 200 and data and data.get('data'):
+            return data['data']
+        return None
+
+    def search_anime(self, name):
+        return self.get_pages('/anime/search', {'name': name})
+
+    def subtitles(self, anime_id, episode=None):
+        params = {'episode': episode} if episode is not None else {}
+        return self.get_pages('/subtitles/anime/{0}'.format(anime_id), params)
+
+    def download(self, subtitle_id):
+        """(status, bytes or error json); the response headers are in last_headers"""
+        return self.get('/subtitles/{0}/download'.format(subtitle_id), raw=True)
+
+# ---------------- external subtitles ----------------
+
+def is_external(sub):
+    url = sub.get('url') or ''
+    host = (urlparse(url).netloc or '').lower()
+    return bool(url) and not (host == 'hiyori.cz' or host.endswith('.hiyori.cz'))
+
+def source_name(sub):
+    name = (sub.get('fansub') or {}).get('name')
+    if name:
+        return name
+    host = (urlparse(sub.get('url') or '').netloc or '').lower()
+    if host.startswith('www.'):
+        host = host[4:]
+    return host
+
+def open_in_browser(url):
+    """Opens url in the system's web browser. Returns False where Kodi has
+    no way to start one (e.g. Xbox)."""
+    try:
+        if xbmc.getCondVisibility('System.Platform.Android'):
+            xbmc.executebuiltin('StartAndroidActivity("","android.intent.action.VIEW","","{0}")'.format(url))
+            return True
+        if xbmc.getCondVisibility('System.Platform.UWP') or xbmc.getCondVisibility('System.Platform.IOS') \
+                or xbmc.getCondVisibility('System.Platform.TVOS'):
+            return False
+        if xbmc.getCondVisibility('System.Platform.Windows'):
+            os.startfile(url)
+            return True
+        if xbmc.getCondVisibility('System.Platform.OSX'):
+            subprocess.Popen(['open', url])
+            return True
+        if xbmc.getCondVisibility('System.Platform.Linux'):
+            subprocess.Popen(['xdg-open', url])
+            return True
+    except Exception as e:
+        log("couldn't open a browser: {0}".format(e))
+    return False
+
+def show_external(sub):
+    url = sub.get('url') or ''
+    name = source_name(sub)
+    log("external subtitle ({0}): {1}".format(name, url))
+    if url and open_in_browser(url):
+        notify(L('Opening {0} in your web browser.', 'Otevírám {0} ve webovém prohlížeči.', name))
+        return
+    xbmcgui.Dialog().textviewer(L('External subtitles - {0}', 'Externí titulky - {0}', name),
+                                L('These subtitles are only available on the website of {0}:\n\n{1}',
+                                  'Tyto titulky jsou dostupné jen na webu {0}:\n\n{1}', name, url))
 
 # ---------------- Kodi-facing actions ----------------
 
@@ -452,6 +570,31 @@ def append_subtitle(lang_name, flag_code, label2, url_params):
     )
     xbmcplugin.addDirectoryItem(handle=HANDLE, url=url, listitem=listitem, isFolder=False)
 
+def subtitle_label(sub):
+    parts = [L("Ep {0}", "Ep {0}", sub.get('episode'))]
+    if sub.get('title'):
+        parts.append(sub['title'])
+    extra = ", ".join(x for x in (sub.get('release'), sub.get('version') and "v" + str(sub['version'])) if x)
+    text = " - ".join(parts) + (" ({0})".format(extra) if extra else "")
+    if is_external(sub):
+        return L("External - {0} - {1}", "Externí - {0} - {1}", source_name(sub), text)
+    name = source_name(sub)
+    return "{0} - {1}".format(name, text) if name else text
+
+def find_anime(api, query, season, mal_id):
+    if mal_id:
+        anime = api.anime_by_mal(mal_id)
+        if anime:
+            log("found by MAL ID {0}: '{1}' (id={2})".format(mal_id, anime_title(anime), anime.get('id')))
+            return anime
+        log("MAL ID {0} not on Hiyori, searching by name".format(mal_id))
+    if not query:
+        return None
+    animes = api.search_anime(query)
+    log("{0} anime match(es) for '{1}'".format(len(animes), query))
+    candidates = keep_wanted_season(animes, season, anime_names)
+    return pick_best_anime(query, candidates)
+
 def handle_search(params, is_manual):
     username = ADDON.getSetting('username')
     password = ADDON.getSetting('password')
@@ -460,13 +603,14 @@ def handle_search(params, is_manual):
         ADDON.openSettings()
         return
 
-    season = episode = None
+    season = episode = mal_id = None
     if is_manual:
         query_raw = params.get('searchstring', [''])[0]
         query, season, episode = extract_season_episode(query_raw)
         if not query:
             query = clean_release_title(query_raw)
     else:
+        mal_id = playing_mal_id()
         tvshow = xbmc.getInfoLabel("VideoPlayer.TVshowtitle")
         title = tvshow or xbmc.getInfoLabel("VideoPlayer.OriginalTitle") or xbmc.getInfoLabel("VideoPlayer.Title")
         season_label = xbmc.getInfoLabel("VideoPlayer.Season")
@@ -494,106 +638,108 @@ def handle_search(params, is_manual):
     query, title_season = split_season_title((query or "").strip())
     if season is None:
         season = title_season
-    if not query:
+    if not query and not mal_id:
         log("no usable search query, aborting")
         return
 
-    log("query='{0}' season={1} episode={2} manual={3}".format(query, season, episode, is_manual))
+    log("query='{0}' season={1} episode={2} mal_id={3} manual={4}".format(query, season, episode, mal_id, is_manual))
 
-    session = requests.Session()
-    if not login(session, username, password):
-        notify(L('Hiyori.cz login failed - check username/password in addon settings.', 'Přihlášení k hiyori.cz selhalo - zkontrolujte jméno a heslo v nastavení doplňku.'))
-        return
-
-    shows = search_site(session, query)
-    log("{0} show match(es) for '{1}'".format(len(shows), query))
-    if not shows:
-        return
-
-    best = pick_best_match(query, keep_wanted_season(shows, season, lambda s: [s['title']]))
-    log("picked show: '{0}' (id={1})".format(best['title'], best['id']))
-
+    api = Hiyori(username, password)
     try:
-        resp = session.get("{0}/anime/{1}".format(BASE_URL, best['id']), headers=HEADERS, timeout=15)
-        html_text = resp.text
-    except Exception as e:
-        log("subtitle table fetch failed: {0}".format(e))
+        anime = find_anime(api, query, season, mal_id)
+        if not anime:
+            return
+        log("picked anime: '{0}' (id={1}, mal={2})".format(anime_title(anime), anime.get('id'), anime.get('mal_id')))
+
+        subs = api.subtitles(anime['id'], episode) if episode is not None else []
+        if episode is not None and not subs:
+            log("no subtitles for episode {0}, showing the full list instead".format(episode))
+        if not subs:
+            subs = api.subtitles(anime['id'])
+    except HiyoriError as e:
+        notify(str(e))
         return
 
-    rows = parse_subtitle_rows(html_text)
+    wanted_langs = get_allowed_languages(params)
+    log("{0} subtitle(s) from Hiyori, languages {1}, Kodi wants {2}".format(
+        len(subs), sorted(set(str(s.get('language')) for s in subs)), sorted(wanted_langs or [])))
+    # Czech and Slovak readers understand each other's subtitles, so asking
+    # for either one shows both; the wanted language is listed first.
+    allowed_langs = set(wanted_langs) if wanted_langs else None
+    if allowed_langs and allowed_langs & set(LANG_NAMES.values()):
+        allowed_langs |= set(LANG_NAMES.values())
 
-    if episode is not None:
-        matching = [r for r in rows if r['ep'] == str(episode)]
-        if matching:
-            rows = matching
-        else:
-            log("no rows matched episode {0}, showing full list instead".format(episode))
+    def lang_of(sub):
+        code = (sub.get('language') or '').upper()
+        return code, LANG_NAMES.get(code, code or 'Czech')
 
-    allowed_langs = get_allowed_languages(params)
+    subs = sorted(subs, key=lambda sub: not wanted_langs or lang_of(sub)[1] not in wanted_langs)
     saved = {}
     shown = 0
-    for i, row in enumerate(rows):
-        lang_name = LANG_NAMES.get(row['lang'], row['lang'])
+    for i, sub in enumerate(subs):
+        code, lang_name = lang_of(sub)
         if allowed_langs and lang_name not in allowed_langs:
             continue
         rid = str(i)
-        saved[rid] = row
-        prefix = "" if row['internal'] else "[{0}] ".format(external_source_name(row['href']))
-        label2 = "{0}Ep {1} - {2}".format(prefix, row['ep'], row['title'])
-        append_subtitle(lang_name, LANG_FLAGS.get(row['lang'], ''), label2, {"action": "download", "rid": rid})
+        saved[rid] = sub
+        append_subtitle(lang_name, LANG_FLAGS.get(code, ''), subtitle_label(sub), {"action": "download", "rid": rid})
         shown += 1
 
-    save_rows(saved)
-    log("listed {0} subtitle(s) for '{1}'".format(shown, best['title']))
+    save_json(ROWS_FILE, saved)
+    log("listed {0} subtitle(s) for '{1}'".format(shown, anime_title(anime)))
+
+def guess_extension(content_disposition, fmt, body_sample):
+    m = re.search(r'filename\*?=[^\'"]*[\'"]?([^\'";\r\n]+)', content_disposition or "")
+    if m:
+        ext_m = re.search(r'\.([A-Za-z0-9]+)$', m.group(1))
+        if ext_m:
+            return "." + ext_m.group(1).lower()
+    if fmt and re.match(r'^[A-Za-z0-9]{2,4}$', fmt):
+        return "." + fmt.lower()
+    try:
+        sample_text = body_sample.decode('utf-8', 'ignore')
+    except Exception:
+        sample_text = ""
+    if sample_text.lstrip('\ufeff').strip().startswith("[Script Info]"):
+        return ".ass"
+    return ".srt"
 
 def handle_download(params):
     rid = params.get('rid', [None])[0]
-    if rid is None:
-        notify(L('Nothing to download.', 'Není co stáhnout.'))
-        return
-    rows = load_rows()
-    row = rows.get(rid)
-    if not row:
+    sub = load_json(ROWS_FILE).get(rid) if rid is not None else None
+    if not sub:
         notify(L('Subtitle info expired - please search again.', 'Údaje o titulcích vypršely - vyhledejte prosím znovu.'))
         return
 
-    if not row.get('internal', True):
-        # external/forwarded subtitle - never auto-downloaded (it's hosted
-        # on another fansub site with its own separate login)
-        source = external_source_name(row['href'])
-        xbmcgui.Dialog().textviewer(L('External subtitle link - {0}', 'Odkaz na externí titulky - {0}', source), row['href'])
-        log("external subtitle link shown ({0}): {1}".format(source, row['href']))
+    if is_external(sub):
+        show_external(sub)
         return
 
-    username = ADDON.getSetting('username')
-    password = ADDON.getSetting('password')
-    session = requests.Session()
-    if not login(session, username, password):
-        notify(L('Login failed - check username/password in addon settings.', 'Přihlášení selhalo - zkontrolujte jméno a heslo v nastavení doplňku.'))
-        return
-
+    api = Hiyori(ADDON.getSetting('username'), ADDON.getSetting('password'))
     try:
-        resp = session.get(row['href'], headers=HEADERS, timeout=20)
-        content = resp.content
-        content_disposition = resp.headers.get('Content-Disposition', '')
-    except Exception as e:
-        log("download failed: {0}".format(e))
+        status, content = api.download(sub['id'])
+    except HiyoriError as e:
+        notify(str(e))
+        return
+
+    if status == 400 and sub.get('url'):
+        # Hiyori only links to it after all
+        show_external(sub)
+        return
+    if status != 200 or not isinstance(content, bytes) or not content:
         notify(L('Download failed (see debug log).', 'Stažení selhalo (podrobnosti v logu).'))
         return
-
-    if not content or content.lstrip()[:1] == b'<':
-        notify(L('Download failed - unexpected response (see debug log). Try again in a moment.', 'Stažení selhalo - neočekávaná odpověď (podrobnosti v logu). Zkuste to za chvíli znovu.'))
-        log("download got empty/HTML body for ep {0} [{1}]".format(row.get('ep'), row.get('lang')))
+    if content.lstrip()[:1] in (b'<', b'{'):
+        notify(L('Download failed - unexpected response (see debug log).', 'Stažení selhalo - neočekávaná odpověď (podrobnosti v logu).'))
+        log("download got an HTML/JSON body instead of a subtitle for id {0}".format(sub.get('id')))
         return
-
     if len(content) > MAX_DOWNLOAD_BYTES:
         notify(L('Download refused - file is larger than expected (see debug log).', 'Stažení odmítnuto - soubor je větší, než by měl být (podrobnosti v logu).'))
-        log("download refused: {0} bytes exceeds MAX_DOWNLOAD_BYTES {1}".format(
-            len(content), MAX_DOWNLOAD_BYTES))
+        log("download refused: {0} bytes exceeds MAX_DOWNLOAD_BYTES {1}".format(len(content), MAX_DOWNLOAD_BYTES))
         return
 
-    ext = guess_extension(content_disposition, content[:200])
-    filename = "hiyori_ep{0}_{1}_{2}{3}".format(row['ep'], row['lang'], int(time.time()), ext)
+    ext = guess_extension(api.last_headers.get('Content-Disposition', ''), sub.get('format'), content[:200])
+    filename = "hiyori_ep{0}_{1}_{2}{3}".format(sub.get('episode'), (sub.get('language') or 'CZ').upper(), int(time.time()), ext)
     filepath = os.path.join(TEMP_DIR, filename)
     try:
         with open(filepath, 'wb') as f:
